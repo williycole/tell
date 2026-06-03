@@ -7,6 +7,9 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600&display=swap" rel="stylesheet">
 <script>
+try { window.TELL_DIFF = __TELL_DIFF_PLACEHOLDER__; } catch(e) { window.TELL_DIFF = null; }
+try { window.TELL_EXPL = __TELL_EXPL_PLACEHOLDER__; } catch(e) { window.TELL_EXPL = null; }
+// Legacy single-blob format (cached reports written before v1.3)
 try { window.TELL_DATA = __TELL_DATA_PLACEHOLDER__; } catch(e) { window.TELL_DATA = null; }
 </script>
 <script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
@@ -102,7 +105,27 @@ const DEMO_DATA = {
   ]
 };
 
-const DATA = (window.TELL_DATA && typeof window.TELL_DATA === 'object') ? window.TELL_DATA : DEMO_DATA;
+function mergeData(diff, expl) {
+  if (!diff || !expl || typeof diff !== 'object' || typeof expl !== 'object') return null;
+  try {
+    return {
+      ...expl,
+      files: (diff.files || diff).map((f, i) => ({
+        ...f,
+        hunks: (f.hunks || []).map((h, j) => ({
+          ...h,
+          explanation: expl.files?.[i]?.hunks?.[j]?.explanation || null,
+        })),
+      })),
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+const DATA = mergeData(window.TELL_DIFF, window.TELL_EXPL)
+  || (window.TELL_DATA && typeof window.TELL_DATA === 'object' ? window.TELL_DATA : null)
+  || DEMO_DATA;
 
 const C = {
   bg:'#0e1014', bgPanel:'#13161b', bgHeader:'#0a0c0f', border:'#2a2f3a', borderFoc:'#e6a817',

@@ -174,14 +174,54 @@ export function parseDiff(input: string): DiffFile[] {
   return files;
 }
 
+// ── Compact model-input format ─────────────────────────────────────────────
+
+interface ModelLine {
+  t: 'add' | 'del';
+  o?: number;
+  n?: number;
+  x: string;
+}
+
+interface ModelHunk {
+  header: string;
+  lines: ModelLine[];
+}
+
+interface ModelFile {
+  name: string;
+  status: 'A' | 'D' | 'M' | 'R';
+  hunks: ModelHunk[];
+}
+
+export function toModelJSON(files: DiffFile[]): ModelFile[] {
+  return files.map(f => ({
+    name: f.name,
+    status: f.status,
+    hunks: f.hunks.map(h => ({
+      header: h.header,
+      lines: h.lines
+        .filter(l => l.type !== 'ctx')
+        .map(l => {
+          const line: ModelLine = { t: l.type as 'add' | 'del', x: l.text };
+          if (l.oldNum !== null) line.o = l.oldNum;
+          if (l.newNum !== null) line.n = l.newNum;
+          return line;
+        }),
+    })),
+  }));
+}
+
 // ── CLI entry point ────────────────────────────────────────────────────────
 
 if (require.main === module) {
+  const modelMode = process.argv.includes('--model');
   const rl = createInterface({ input: process.stdin });
   const chunks: string[] = [];
   rl.on('line', (line) => chunks.push(line));
   rl.on('close', () => {
-    const result = parseDiff(chunks.join('\n'));
+    const parsed = parseDiff(chunks.join('\n'));
+    const result = modelMode ? toModelJSON(parsed) : parsed;
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
   });
 }

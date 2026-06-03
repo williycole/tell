@@ -98,18 +98,24 @@ If `git fetch origin` fails, stop immediately and report the error to the user:
 
 Do not proceed to Step 3b.
 
-**Step 3b — Run the full diff through the parser**
+**Step 3b — Run the parser twice: once for display, once for model input**
 
+**Display diff** (full format — used as `TELL_DIFF` in Step 6b):
 ```bash
 git diff origin/<base>...origin/<head> | ts-node <SKILL_DIR>/tell-parse.ts
 ```
+Store the output as `DISPLAY_JSON`. This is the full `DiffFile[]` array with all lines, line numbers, and structural metadata — used by the HTML viewer.
 
-This outputs a `DiffFile[]` JSON array. Each element contains:
-- `name`, `oldName`, `status`, `additions`, `deletions`
-- `hunks[]` — each with `header`, `hunkStartOld`, `hunkStartNew`, `hunkLinesOld`, `hunkLinesNew`, `lines[]`
-- Each line: `{ type, oldNum, newNum, text }` — **text has no leading `+`/`-`/space**
+**Model input** (compact format — what you read to write explanations):
+```bash
+git diff origin/<base>...origin/<head> | ts-node <SKILL_DIR>/tell-parse.ts --model
+```
+The `--model` flag strips context lines and uses compact field names (`t`, `o`, `n`, `x`). This is the diff representation you should reason over when writing explanations. Each element contains:
+- `name`, `status`
+- `hunks[]` — each with `header`, `lines[]` (add/del only)
+- Each line: `{ t: "add"|"del", o?: oldLineNum, n?: newLineNum, x: text }`
 
-Copy this output directly into the `files[]` section of the Tell JSON. Do not recompute or adjust any field. The only thing the model adds is `explanation` for each hunk.
+Do not use the `--model` output for the `TELL_DIFF` variable — use `DISPLAY_JSON` for that. The `--model` output is your working copy for generating explanations.
 
 ---
 
@@ -148,28 +154,36 @@ Stop and wait for confirmation. If they say no, end the skill.
 git diff HEAD --stat
 ```
 
-If there are changes, use them:
+If there are changes, run the parser twice (display + model input):
 ```bash
+# Display diff (store as DISPLAY_JSON)
 git diff HEAD | ts-node <SKILL_DIR>/tell-parse.ts
+# Model input
+git diff HEAD | ts-node <SKILL_DIR>/tell-parse.ts --model
 ```
 
 If there are no local changes (clean working tree and index), fall back to branch changes vs main:
 ```bash
+# Display diff (store as DISPLAY_JSON)
 git diff origin/main...HEAD | ts-node <SKILL_DIR>/tell-parse.ts
+# Model input
+git diff origin/main...HEAD | ts-node <SKILL_DIR>/tell-parse.ts --model
 ```
 Try `origin/master` if `origin/main` doesn't exist.
 
 If `git fetch origin` is needed first, run it — and if it fails, report the error and stop (same rule as MR mode).
 
-**Step 2c — Copy parser output into `files[]`**
+**Step 2c — Use model input for explanations; store DISPLAY_JSON for injection**
 
-Same as MR mode Step 3b — copy verbatim, add `explanation` per hunk.
+Same as MR mode Step 3b — use `--model` output to reason over changes and write explanations. Store the default (no flag) output as `DISPLAY_JSON` for `TELL_DIFF` in Step 6b.
 
 ---
 
 ## Both modes continue here
 
 ### Step 4 — Build the explanation
+
+You are reading the `--model` output from Step 3b: compact format with short field names (`t`, `o`/`n`, `x`) and no context lines — only `add` and `del` lines appear. The full context lines exist in `DISPLAY_JSON` but you don't need them to write explanations.
 
 For each file changed:
 
@@ -206,7 +220,9 @@ After all files:
 
 ### Step 6 — Generate Tell HTML report and open in browser
 
-#### 6a — Build the JSON
+#### 6a — Build the lean explanation JSON (TELL_EXPL)
+
+This is the only JSON you output. It does **not** include `lines[]` — the display diff data comes from `DISPLAY_JSON` (Step 3b) and is injected separately as `TELL_DIFF`. Your output provides explanations, metadata, and coverage only.
 
 ```json
 {
@@ -226,24 +242,10 @@ After all files:
   "files": [
     {
       "name": "<full file path>",
-      "status": "<M|A|D>",
       "additions": 0,
       "deletions": 0,
       "hunks": [
         {
-          "header": "<@@ -X,Y +A,B @@>",
-          "hunkStartOld": 0,
-          "hunkStartNew": 0,
-          "hunkLinesOld": 0,
-          "hunkLinesNew": 0,
-          "lines": [
-            {
-              "type": "<ctx|add|del>",
-              "oldNum": null,
-              "newNum": null,
-              "text": "<line content — NO leading +/-/space prefix>"
-            }
-          ],
           "explanation": {
             "summary": "<5–8 word summary>",
             "detail": "<1–3 sentences. Use **bold** and `backtick code`.>",
@@ -272,6 +274,12 @@ After all files:
 }
 ```
 
+**File/hunk ordering rules:**
+- `files[]` must have exactly the same number of entries as `DISPLAY_JSON`, in the same order.
+- Each file's `hunks[]` must have exactly the same count as in `DISPLAY_JSON`, in the same order.
+- Do not skip files or hunks even if a file has zero hunks — include an empty `hunks: []`.
+- The template merges by index (`files[i].hunks[j]`); mismatched counts produce missing explanations.
+
 **`learn` field schema** (when `--learn` is active and hunk has a teachable concept):
 ```json
 "learn": {
@@ -284,13 +292,6 @@ After all files:
 ```
 
 When `idiomatic: false`, `preferred` contains a short code snippet or description of what the idiomatic version looks like.
-
-**Line rules:**
-- `lines[]` comes entirely from parser output — copy it verbatim. Do not recompute, adjust, or supplement.
-- `type`: `ctx` = unchanged context, `add` = added line, `del` = removed line
-- `oldNum` / `newNum`: set by the parser. The model never touches these.
-- `text`: already stripped of leading `+`/`-`/space by the parser.
-- If a hunk is too large to include in full (e.g. a 500-line new file), insert a single placeholder where the omitted lines would be: `{ "type": "ctx", "oldNum": null, "newNum": null, "text": "... N lines omitted" }` — never fabricate code.
 
 #### 6b — Inject and open
 
@@ -312,12 +313,16 @@ Tell the user: "Opened cached report. Run with `--force` to regenerate." Then st
 **Otherwise — inject and open:**
 
 1. Read `TEMPLATE` using the Read tool
-2. Replace the literal string `__TELL_DATA_PLACEHOLDER__` with the full JSON string
-3. Write the result to `OUT` using the Write tool
-4. Open `OUT` in the browser:
+2. Replace `__TELL_DIFF_PLACEHOLDER__` with the `DISPLAY_JSON` string (full parser output from Step 3b, no `--model` flag)
+3. Replace `__TELL_EXPL_PLACEHOLDER__` with the lean explanation JSON string (your Step 6a output)
+4. Replace `__TELL_DATA_PLACEHOLDER__` with `null` (keeps legacy fallback path inert)
+5. Write the result to `OUT` using the Write tool
+6. Open `OUT` in the browser:
    - Mac: `open "<OUT>"`
    - Linux: `xdg-open "<OUT>"`
    - Windows: `start "<OUT>"`
+
+Escape any `</script>` sequences in both JSON strings before injection: replace `</script>` with `<\/script>`.
 
 After opening the report, print the terminal summary (below) and then **stay in conversation**. Do not end the skill. The full diff, issue context, and all hunk explanations remain loaded — the user can ask follow-up questions about any hunk, file, requirement, or concept directly in the terminal.
 
@@ -373,8 +378,8 @@ Ask me anything — reference hunks by number, e.g. "explain hunk 7 further"
 7. **Don't invent requirements.** Only use what's in the issue and MR description.
 8. **Keep explanations short.** 1–3 sentences per hunk.
 9. **Use CLI tools.** `glab` for GitLab, `gh` for GitHub. No curl, no raw API calls.
-10. **`lines[]` comes from the parser, not the model.** Run `tell-parse.ts` on the raw git diff and copy its output. Never compute `oldNum`, `newNum`, `additions`, `deletions`, or line text yourself — the parser is the single source of truth for all mechanical diff data.
-11. **Never fabricate diff lines.** If the parser output is unavailable (e.g. ts-node missing), stop and tell the user rather than reconstructing from memory. Fabricated lines mislead reviewers and are worse than omitted lines. When a hunk is genuinely too large, use a placeholder: `{ "type": "ctx", "oldNum": null, "newNum": null, "text": "... N lines omitted" }`.
+10. **The parser owns all diff data; `lines[]` never appears in model output.** Run `tell-parse.ts --model` for your working input (compact, no ctx lines). Run `tell-parse.ts` (no flag) for `DISPLAY_JSON` injected as `TELL_DIFF`. Your output JSON (`TELL_EXPL`) contains only `explanation` per hunk — no `lines[]`, no `hunkStart*`, no line numbers. Never compute line numbers or line text yourself.
+11. **Never fabricate diff lines.** If the parser output is unavailable (e.g. ts-node missing), stop and tell the user rather than reconstructing from memory. Fabricated lines mislead reviewers and are worse than omitted lines.
 
 ## Installation
 
